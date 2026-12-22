@@ -126,7 +126,7 @@ void HTZSafe::activate_device_(uint16_t identifier) {
     return;
   // Every valid packet pushes the off-timer out; only publish on the rising edge
   if (active_devices_.find(identifier) == active_devices_.end()) {
-    ESP_LOGI(TAG, "Activated device: %s (ID: 0x%04x)", it->second->get_name().c_str(), identifier);
+    ESP_LOGI(TAG, "Activated device ID 0x%04x", identifier);
     it->second->publish_state(true);
   }
   active_devices_[identifier] = millis() + activation_duration_;
@@ -135,7 +135,7 @@ void HTZSafe::activate_device_(uint16_t identifier) {
 void HTZSafe::deactivate_device_(uint16_t identifier) {
   auto it = sensors_.find(identifier);
   if (it != sensors_.end()) {
-    ESP_LOGI(TAG, "Deactivated device: %s (ID: 0x%04x)", it->second->get_name().c_str(), identifier);
+    ESP_LOGI(TAG, "Deactivated device ID 0x%04x", identifier);
     it->second->publish_state(false);
   }
   active_devices_.erase(identifier);
@@ -151,7 +151,10 @@ void HTZSafe::raw_add_(uint8_t byte) {
 void HTZSafe::raw_flush_() {
   if (raw_len_ == 0)
     return;
-  ESP_LOGI(TAG, "RAW (%u bytes): %s", raw_len_, format_hex_pretty(raw_buf_, raw_len_).c_str());
+  char hex[sizeof(raw_buf_) * 3 + 1];
+  for (uint8_t i = 0; i < raw_len_; i++)
+    snprintf(hex + i * 3, 4, "%02X ", raw_buf_[i]);
+  ESP_LOGI(TAG, "RAW (%u bytes): %s", raw_len_, hex);
   raw_len_ = 0;
 }
 
@@ -163,7 +166,7 @@ void HTZSafe::dump_config() {
   ESP_LOGCONFIG(TAG, "  Activation duration: %ums", (unsigned) activation_duration_);
   ESP_LOGCONFIG(TAG, "  Registered devices: %u", (unsigned) sensors_.size());
   for (const auto &entry : sensors_) {
-    ESP_LOGCONFIG(TAG, "    - %s (ID: 0x%04x)", entry.second->get_name().c_str(), entry.first);
+    ESP_LOGCONFIG(TAG, "    - ID 0x%04x", entry.first);
   }
 }
 

@@ -5,13 +5,10 @@ namespace esphome {
 namespace htzsafe {
 
 static const char *TAG = "htzsafe";
+static const uint8_t HEADER_BYTES[3] = {0xeb, 0xaf, 0x05};
 
 void HTZSafe::setup() {
-  ESP_LOGI(TAG, "Setting up HTZSafe component");
-  
-  // Log all registered devices and initialize state to false
   for (const auto &entry : sensors_) {
-    ESP_LOGI(TAG, "Registered device: %s (ID: 0x%04x)", entry.second->get_name().c_str(), entry.first);
     entry.second->publish_state(false);
   }
 }
@@ -20,125 +17,119 @@ void HTZSafe::register_sensor(HTZSafeBinarySensor *sensor, uint16_t identifier) 
   sensors_[identifier] = sensor;
 }
 
-void HTZSafe::loop() {
-  // Check if pending activation window has expired
-  if (pending_identifier_ != 0 && millis() - pending_activation_time_ > ACTIVATION_WINDOW) {
-    ESP_LOGD(TAG, "Activation window expired for device 0x%04x (only %d 0x92 bytes received)", 
-             pending_identifier_, consecutive_0x92_count_);
-    pending_identifier_ = 0;
-    consecutive_0x92_count_ = 0;
-    extra_bytes_count_ = 0;
-  }
-  
-  // Process any available data
-  while (this->available()) {
-    uint8_t byte = this->read();
-    
-    // If we're waiting for 0x92 bytes after a valid header
-    if (pending_identifier_ != 0) {
-      // Skip the 4 extra bytes after identifier
-      if (extra_bytes_count_ < EXTRA_BYTES_COUNT) {
-        extra_bytes_count_++;
-        ESP_LOGV(TAG, "Skipping extra byte %d/4: 0x%02x", extra_bytes_count_, byte);
-        continue;
-      }
-      
-      // Now count 0x92 bytes
-      if (byte == 0x92) {
-        consecutive_0x92_count_++;
-        if (consecutive_0x92_count_ >= REQUIRED_0x92_COUNT) {
-          // Got enough 0x92 bytes, activate the device
-          activate_device_(pending_identifier_);
-          pending_identifier_ = 0;
-          consecutive_0x92_count_ = 0;
-          extra_bytes_count_ = 0;
-        }
-        continue;
-      } else {
-        // Non-0x92 byte received, reset pending activation
-        ESP_LOGD(TAG, "Non-0x92 byte (0x%02x) received, resetting pending activation for 0x%04x", 
-                 byte, pending_identifier_);
-        pending_identifier_ = 0;
-        consecutive_0x92_count_ = 0;
-        extra_bytes_count_ = 0;
-        // Fall through to process this byte normally
-      }
-    }
-    
-    // Look for the start of the header (0xeb)
-    if (buffer_index_ == 0) {
-      if (byte == 0xeb) {
-        read_buffer_[buffer_index_] = byte;
-        buffer_index_++;
-        bytes_skipped_ = 0;
-      } else {
-        bytes_skipped_++;
-      }
-      continue;
-    }
-    
-    read_buffer_[buffer_index_] = byte;
-    buffer_index_++;
-
-    // Header: 0xebaf05 (3 bytes) + identifier (2 bytes) = 5 bytes total
-    if (buffer_index_ >= 5) {
-      process_data_();
-      buffer_index_ = 0;
-    }
-  }
-
-  // Check for devices that should be deactivated
-  uint32_t now = millis();
-  std::vector<uint16_t> to_deactivate;
-  
-  for (auto &entry : active_devices_) {
-    if (now >= entry.second) {
-      to_deactivate.push_back(entry.first);
-    }
-  }
-
-  for (uint16_t id : to_deactivate) {
-    deactivate_device_(id);
-  }
+void HTZSafe::reset_parser_() {
+  state_ = HEADER;
+  header_idx_ = 0;
+  id_idx_ = 0;
+  extra_seen_ = 0;
+  count_0x92_ = 0;
 }
 
-void HTZSafe::process_data_() {
-  // Extract header (3 bytes): 0xebaf05
-  uint32_t header = (read_buffer_[0] << 16) | (read_buffer_[1] << 8) | read_buffer_[2];
+void HTZSafe::loop() {
+  uint32_t now = millis();
 
-  if (header != HEADER) {
-    ESP_LOGW(TAG, "Invalid header: 0x%06x, expected: 0x%06x", header, HEADER);
-    return;
+  // Give up waiting for a 0x92 run (only relevant when required_0x92_count_ > 0)
+  if ((state_ == EXTRA || state_ == PAYLOAD) && now - state_started_ > PENDING_WINDOW) {
+    ESP_LOGD(TAG, "Timed out waiting for 0x92 run for 0x%04x (%d/%d seen)", current_id_, count_0x92_,
+             required_0x92_count_);
+    reset_parser_();
   }
 
-  // Extract identifier (2 bytes)
-  uint16_t identifier = (read_buffer_[3] << 8) | read_buffer_[4];
-  
-  // Check if this is a known device
-  auto it = sensors_.find(identifier);
-  if (it != sensors_.end()) {
-    // Set up pending activation - wait for 4 extra bytes then 0x92 bytes
-    pending_identifier_ = identifier;
-    consecutive_0x92_count_ = 0;
-    extra_bytes_count_ = 0;
-    pending_activation_time_ = millis();
-    ESP_LOGD(TAG, "Received valid header for device: %s (ID: 0x%04x), waiting for 4 extra bytes + 0x92 bytes", 
-             it->second->get_name().c_str(), identifier);
-  } else {
-    ESP_LOGW(TAG, "Unknown device identifier: 0x%04x", identifier);
+  while (this->available()) {
+    uint8_t byte;
+    if (!this->read_byte(&byte))
+      break;
+    if (log_raw_)
+      raw_add_(byte);
+    process_byte_(byte);
+  }
+
+  // Flush a raw dump once the line has been quiet for a moment
+  if (log_raw_ && raw_len_ > 0 && now - raw_last_byte_ms_ > RAW_IDLE_GAP)
+    raw_flush_();
+
+  // Deactivate expired devices (wrap-safe compare)
+  std::vector<uint16_t> to_deactivate;
+  for (auto &entry : active_devices_) {
+    if ((int32_t) (now - entry.second) >= 0)
+      to_deactivate.push_back(entry.first);
+  }
+  for (uint16_t id : to_deactivate)
+    deactivate_device_(id);
+}
+
+// Byte-at-a-time state machine:
+//   HEADER  -> match eb af 05 (resyncs on any stray 0xeb)
+//   IDENT   -> read 2-byte device id; unknown ids are ignored
+//   known id, required_0x92_count_ == 0 -> activate immediately
+//   otherwise EXTRA (skip N bytes) -> PAYLOAD (count consecutive 0x92)
+void HTZSafe::process_byte_(uint8_t byte) {
+  switch (state_) {
+    case HEADER:
+      if (byte == HEADER_BYTES[header_idx_]) {
+        header_idx_++;
+        if (header_idx_ == 3) {
+          state_ = IDENT;
+          id_idx_ = 0;
+          current_id_ = 0;
+        }
+      } else {
+        // A mismatch might itself be the start of a new header
+        header_idx_ = (byte == HEADER_BYTES[0]) ? 1 : 0;
+      }
+      break;
+
+    case IDENT:
+      current_id_ = (current_id_ << 8) | byte;
+      if (++id_idx_ < 2)
+        break;
+
+      if (sensors_.find(current_id_) == sensors_.end()) {
+        ESP_LOGW(TAG, "Unknown device identifier: 0x%04x", current_id_);
+        reset_parser_();
+      } else if (required_0x92_count_ == 0) {
+        activate_device_(current_id_);
+        reset_parser_();
+      } else {
+        state_ = EXTRA;
+        extra_seen_ = 0;
+        count_0x92_ = 0;
+        state_started_ = millis();
+        if (extra_bytes_ == 0)
+          state_ = PAYLOAD;
+      }
+      break;
+
+    case EXTRA:
+      if (++extra_seen_ >= extra_bytes_)
+        state_ = PAYLOAD;
+      break;
+
+    case PAYLOAD:
+      if (byte == 0x92) {
+        if (++count_0x92_ >= required_0x92_count_) {
+          activate_device_(current_id_);
+          reset_parser_();
+        }
+      } else {
+        ESP_LOGD(TAG, "Non-0x92 byte 0x%02x after %d x 0x92 for 0x%04x, resetting", byte, count_0x92_, current_id_);
+        reset_parser_();
+        process_byte_(byte);  // this byte may be the start of the next header
+      }
+      break;
   }
 }
 
 void HTZSafe::activate_device_(uint16_t identifier) {
   auto it = sensors_.find(identifier);
-  if (it != sensors_.end()) {
+  if (it == sensors_.end())
+    return;
+  // Every valid packet pushes the off-timer out; only publish on the rising edge
+  if (active_devices_.find(identifier) == active_devices_.end()) {
     ESP_LOGI(TAG, "Activated device: %s (ID: 0x%04x)", it->second->get_name().c_str(), identifier);
     it->second->publish_state(true);
-    // Schedule deactivation in 5 seconds
-    active_devices_[identifier] = millis() + ACTIVATION_DURATION;
-  } else {
-    ESP_LOGW(TAG, "Unknown device identifier: 0x%04x", identifier);
   }
+  active_devices_[identifier] = millis() + activation_duration_;
 }
 
 void HTZSafe::deactivate_device_(uint16_t identifier) {
@@ -146,13 +137,31 @@ void HTZSafe::deactivate_device_(uint16_t identifier) {
   if (it != sensors_.end()) {
     ESP_LOGI(TAG, "Deactivated device: %s (ID: 0x%04x)", it->second->get_name().c_str(), identifier);
     it->second->publish_state(false);
-    active_devices_.erase(identifier);
   }
+  active_devices_.erase(identifier);
+}
+
+void HTZSafe::raw_add_(uint8_t byte) {
+  if (raw_len_ >= sizeof(raw_buf_))
+    raw_flush_();
+  raw_buf_[raw_len_++] = byte;
+  raw_last_byte_ms_ = millis();
+}
+
+void HTZSafe::raw_flush_() {
+  if (raw_len_ == 0)
+    return;
+  ESP_LOGI(TAG, "RAW (%u bytes): %s", raw_len_, format_hex_pretty(raw_buf_, raw_len_).c_str());
+  raw_len_ = 0;
 }
 
 void HTZSafe::dump_config() {
   ESP_LOGCONFIG(TAG, "HTZSafe:");
-  ESP_LOGCONFIG(TAG, "  Registered Devices: %u", sensors_.size());
+  ESP_LOGCONFIG(TAG, "  Log raw bytes: %s", YESNO(log_raw_));
+  ESP_LOGCONFIG(TAG, "  Required 0x92 count: %u (0 = header+ID is enough)", required_0x92_count_);
+  ESP_LOGCONFIG(TAG, "  Extra bytes before 0x92 run: %u", extra_bytes_);
+  ESP_LOGCONFIG(TAG, "  Activation duration: %ums", (unsigned) activation_duration_);
+  ESP_LOGCONFIG(TAG, "  Registered devices: %u", (unsigned) sensors_.size());
   for (const auto &entry : sensors_) {
     ESP_LOGCONFIG(TAG, "    - %s (ID: 0x%04x)", entry.second->get_name().c_str(), entry.first);
   }

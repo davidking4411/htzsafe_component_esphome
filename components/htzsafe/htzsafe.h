@@ -9,9 +9,6 @@
 namespace esphome {
 namespace htzsafe {
 
-static const uint32_t HEADER = 0xebaf05;
-static const uint32_t ACTIVATION_DURATION = 5000;  // 5 seconds in milliseconds
-
 class HTZSafe;
 
 class HTZSafeBinarySensor : public binary_sensor::BinarySensor, public Component {
@@ -33,27 +30,47 @@ class HTZSafe : public Component, public uart::UARTDevice {
 
   void register_sensor(HTZSafeBinarySensor *sensor, uint16_t identifier);
 
+  // Tunables (set from YAML via __init__.py)
+  void set_log_raw(bool v) { log_raw_ = v; }
+  void set_required_0x92_count(uint8_t v) { required_0x92_count_ = v; }
+  void set_extra_bytes(uint8_t v) { extra_bytes_ = v; }
+  void set_activation_duration(uint32_t ms) { activation_duration_ = ms; }
+
  protected:
-  void process_data_();
+  enum State : uint8_t { HEADER, IDENT, EXTRA, PAYLOAD };
+
+  void process_byte_(uint8_t byte);
+  void reset_parser_();
   void activate_device_(uint16_t identifier);
   void deactivate_device_(uint16_t identifier);
+  void raw_add_(uint8_t byte);
+  void raw_flush_();
 
   std::map<uint16_t, HTZSafeBinarySensor *> sensors_;
-  std::map<uint16_t, uint32_t> active_devices_;  // Maps identifier to deactivation time
-  uint8_t read_buffer_[5];
-  uint8_t buffer_index_ = 0;
-  uint32_t bytes_skipped_ = 0;
-  uint32_t loop_count_ = 0;
-  uint32_t last_log_time_ = 0;
-  
-  // Pending activation tracking
-  uint16_t pending_identifier_ = 0;
-  uint8_t consecutive_0x92_count_ = 0;
-  uint8_t extra_bytes_count_ = 0;  // Count of 4 extra bytes after identifier
-  uint32_t pending_activation_time_ = 0;
-  static const uint32_t ACTIVATION_WINDOW = 2000;  // 2 seconds
-  static const uint8_t REQUIRED_0x92_COUNT = 10;
-  static const uint8_t EXTRA_BYTES_COUNT = 4;  // 4 bytes between identifier and 0x92s
+  std::map<uint16_t, uint32_t> active_devices_;  // identifier -> deactivation time
+
+  // Parser state machine
+  State state_ = HEADER;
+  uint8_t header_idx_ = 0;
+  uint8_t id_idx_ = 0;
+  uint16_t current_id_ = 0;
+  uint8_t extra_seen_ = 0;
+  uint8_t count_0x92_ = 0;
+  uint32_t state_started_ = 0;
+
+  // Raw dump buffer
+  uint8_t raw_buf_[64];
+  uint8_t raw_len_ = 0;
+  uint32_t raw_last_byte_ms_ = 0;
+
+  // Config
+  bool log_raw_ = false;
+  uint8_t required_0x92_count_ = 0;  // 0 = activate as soon as header + known ID is seen
+  uint8_t extra_bytes_ = 4;          // bytes between ID and the 0x92 run (only used if count > 0)
+  uint32_t activation_duration_ = 5000;
+
+  static const uint32_t PENDING_WINDOW = 2000;  // ms to wait for the 0x92 run
+  static const uint32_t RAW_IDLE_GAP = 30;      // ms of silence that ends a raw "packet"
 };
 
 }  // namespace htzsafe

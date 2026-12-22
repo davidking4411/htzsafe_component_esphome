@@ -20,10 +20,21 @@ DEVICE_SCHEMA = binary_sensor.binary_sensor_schema(
     cv.Required(CONF_IDENTIFIER): cv.hex_int,
 })
 
+CONF_LOG_RAW = "log_raw"
+CONF_REQUIRED_0X92_COUNT = "required_0x92_count"
+CONF_EXTRA_BYTES = "extra_bytes"
+CONF_ACTIVATION_DURATION = "activation_duration"
+
 CONFIG_SCHEMA = cv.All(
     cv.Schema({
         cv.GenerateID(): cv.declare_id(HTZSafe),
         cv.Required(CONF_DEVICES): cv.ensure_list(DEVICE_SCHEMA),
+        # Hex-dump every burst of UART bytes at INFO level (for reverse engineering)
+        cv.Optional(CONF_LOG_RAW, default=False): cv.boolean,
+        # 0 = a valid header + known ID is enough. Set 10 for the original sensor's behaviour.
+        cv.Optional(CONF_REQUIRED_0X92_COUNT, default=0): cv.int_range(min=0, max=255),
+        cv.Optional(CONF_EXTRA_BYTES, default=4): cv.int_range(min=0, max=32),
+        cv.Optional(CONF_ACTIVATION_DURATION, default="5s"): cv.positive_time_period_milliseconds,
     }).extend(uart.UART_DEVICE_SCHEMA),
 )
 
@@ -32,6 +43,11 @@ async def to_code(config):
     var = cg.new_Pvariable(config[CONF_ID])
     await cg.register_component(var, config)
     await uart.register_uart_device(var, config)
+
+    cg.add(var.set_log_raw(config[CONF_LOG_RAW]))
+    cg.add(var.set_required_0x92_count(config[CONF_REQUIRED_0X92_COUNT]))
+    cg.add(var.set_extra_bytes(config[CONF_EXTRA_BYTES]))
+    cg.add(var.set_activation_duration(config[CONF_ACTIVATION_DURATION]))
 
     for device_config in config[CONF_DEVICES]:
         identifier = device_config[CONF_IDENTIFIER]

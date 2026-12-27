@@ -301,7 +301,7 @@ trip, so without a filter it shows up as a false alarm. On an 0x34c1 sensor ever
 
 ```yaml
 htzsafe:
-  checkin_interval: 7h29min   # default 0s = filter off
+  checkin_interval: 449min    # 7h29m; default 0s = filter off
   checkin_tolerance: 5min     # default 5min
   last_message:               # optional text sensor with the raw bytes of the latest message
     name: "Last message"

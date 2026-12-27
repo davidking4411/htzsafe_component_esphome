@@ -1,10 +1,10 @@
 import esphome.codegen as cg
 import esphome.config_validation as cv
-from esphome.components import uart, binary_sensor
-from esphome.const import CONF_ID, CONF_NAME
+from esphome.components import uart, binary_sensor, text_sensor
+from esphome.const import CONF_ID, ENTITY_CATEGORY_DIAGNOSTIC
 
 DEPENDENCIES = ["uart"]
-AUTO_LOAD = ["binary_sensor"]
+AUTO_LOAD = ["binary_sensor", "text_sensor"]
 
 htzsafe_ns = cg.esphome_ns.namespace("htzsafe")
 HTZSafe = htzsafe_ns.class_("HTZSafe", cg.Component, uart.UARTDevice)
@@ -24,6 +24,9 @@ CONF_LOG_RAW = "log_raw"
 CONF_REQUIRED_0X92_COUNT = "required_0x92_count"
 CONF_EXTRA_BYTES = "extra_bytes"
 CONF_ACTIVATION_DURATION = "activation_duration"
+CONF_CHECKIN_INTERVAL = "checkin_interval"
+CONF_CHECKIN_TOLERANCE = "checkin_tolerance"
+CONF_LAST_MESSAGE = "last_message"
 
 CONFIG_SCHEMA = cv.All(
     cv.Schema({
@@ -35,6 +38,14 @@ CONFIG_SCHEMA = cv.All(
         cv.Optional(CONF_REQUIRED_0X92_COUNT, default=0): cv.int_range(min=0, max=255),
         cv.Optional(CONF_EXTRA_BYTES, default=4): cv.int_range(min=0, max=32),
         cv.Optional(CONF_ACTIVATION_DURATION, default="5s"): cv.positive_time_period_milliseconds,
+        # Ignore a message that arrives this long after the device's previous one. 0s = off.
+        cv.Optional(CONF_CHECKIN_INTERVAL, default="0s"): cv.positive_time_period_milliseconds,
+        cv.Optional(CONF_CHECKIN_TOLERANCE, default="5min"): cv.positive_time_period_milliseconds,
+        # Text sensor with the raw bytes of the latest message
+        cv.Optional(CONF_LAST_MESSAGE): text_sensor.text_sensor_schema(
+            entity_category=ENTITY_CATEGORY_DIAGNOSTIC,
+            icon="mdi:message-text-outline",
+        ),
     }).extend(uart.UART_DEVICE_SCHEMA),
 )
 
@@ -48,6 +59,11 @@ async def to_code(config):
     cg.add(var.set_required_0x92_count(config[CONF_REQUIRED_0X92_COUNT]))
     cg.add(var.set_extra_bytes(config[CONF_EXTRA_BYTES]))
     cg.add(var.set_activation_duration(config[CONF_ACTIVATION_DURATION]))
+
+    cg.add(var.set_checkin_interval(config[CONF_CHECKIN_INTERVAL]))
+    cg.add(var.set_checkin_tolerance(config[CONF_CHECKIN_TOLERANCE]))
+    if CONF_LAST_MESSAGE in config:
+        cg.add(var.set_last_message_sensor(await text_sensor.new_text_sensor(config[CONF_LAST_MESSAGE])))
 
     for device_config in config[CONF_DEVICES]:
         identifier = device_config[CONF_IDENTIFIER]

@@ -41,8 +41,13 @@ void HTZSafe::loop() {
       break;
     if (log_raw_)
       raw_add_(byte);
+    if (capturing_)
+      capture_add_(byte);
     process_byte_(byte);
   }
+
+  if (capturing_ && (now - capture_last_byte_ > CAPTURE_IDLE || now - capture_started_ > CAPTURE_MAX))
+    capture_flush_();
 
   // Flush a raw dump once the line has been quiet for a moment
   if (log_raw_ && raw_len_ > 0 && now - raw_last_byte_ms_ > RAW_IDLE_GAP)
@@ -87,6 +92,8 @@ void HTZSafe::process_byte_(uint8_t byte) {
       if (sensors_.find(current_id_) == sensors_.end()) {
         ESP_LOGW(TAG, "Unknown device identifier: 0x%04x", current_id_);
         reset_parser_();
+      } else if (note_message_(current_id_)) {
+        reset_parser_();  // scheduled check-in, not a trip
       } else if (required_0x92_count_ == 0) {
         activate_device_(current_id_);
         reset_parser_();
@@ -118,6 +125,72 @@ void HTZSafe::process_byte_(uint8_t byte) {
       }
       break;
   }
+}
+
+// Records a message from a known device. Returns true if it is a scheduled check-in.
+//
+// The sensors transmit on their own a fixed time after their last transmission, using the same
+// header and ID as a real trip. A message that starts a new burst checkin_interval_ (+/- the
+// tolerance) after the previous burst is treated as that check-in. The first message after boot
+// has nothing to be compared with, so it always counts as a trip.
+bool HTZSafe::note_message_(uint16_t identifier) {
+  uint32_t now = millis();
+  auto it = bursts_.find(identifier);
+  bool first = it == bursts_.end();
+  uint32_t gap = first ? 0 : now - it->second.started;  // wrap-safe
+
+  if (!first && gap <= BURST_WINDOW)
+    return it->second.checkin;
+
+  bool checkin = false;
+  if (!first && checkin_interval_ > 0) {
+    uint32_t off = gap > checkin_interval_ ? gap - checkin_interval_ : checkin_interval_ - gap;
+    checkin = off <= checkin_tolerance_;
+  }
+  bursts_[identifier] = Burst{now, checkin};
+  if (checkin)
+    ESP_LOGI(TAG, "Check-in from 0x%04x ignored (%u s after its last message)", identifier, (unsigned) (gap / 1000));
+
+  if (capturing_)
+    capture_flush_();
+  capturing_ = true;
+  capture_checkin_ = checkin;
+  capture_first_ = first;
+  capture_id_ = identifier;
+  capture_gap_ = gap;
+  capture_started_ = capture_last_byte_ = now;
+  capture_total_ = capture_run_ = capture_best_run_ = 0;
+  return checkin;
+}
+
+void HTZSafe::capture_add_(uint8_t byte) {
+  if (capture_total_ < sizeof(capture_buf_))
+    capture_buf_[capture_total_] = byte;
+  capture_total_++;
+  capture_run_ = byte == 0x92 ? capture_run_ + 1 : 0;
+  if (capture_run_ > capture_best_run_)
+    capture_best_run_ = capture_run_;
+  capture_last_byte_ = millis();
+}
+
+// Example: "trip 34C1 gap=23696s bytes=31 run92=27 data=01 02 03 04 92 92"
+void HTZSafe::capture_flush_() {
+  capturing_ = false;
+  char gap[16];
+  if (capture_first_) {
+    snprintf(gap, sizeof(gap), "boot");
+  } else {
+    snprintf(gap, sizeof(gap), "%us", (unsigned) (capture_gap_ / 1000));
+  }
+  char text[160];
+  int len = snprintf(text, sizeof(text), "%s %04X gap=%s bytes=%u run92=%u data=", capture_checkin_ ? "check-in" : "trip",
+                     capture_id_, gap, (unsigned) capture_total_, (unsigned) capture_best_run_);
+  for (uint16_t i = 0; i < capture_total_ && i < sizeof(capture_buf_); i++)
+    len += snprintf(text + len, sizeof(text) - len, i == 0 ? "%02X" : " %02X", capture_buf_[i]);
+
+  ESP_LOGI(TAG, "Message: %s", text);
+  if (last_message_sensor_ != nullptr)
+    last_message_sensor_->publish_state(text);
 }
 
 void HTZSafe::activate_device_(uint16_t identifier) {
@@ -164,6 +237,12 @@ void HTZSafe::dump_config() {
   ESP_LOGCONFIG(TAG, "  Required 0x92 count: %u (0 = header+ID is enough)", required_0x92_count_);
   ESP_LOGCONFIG(TAG, "  Extra bytes before 0x92 run: %u", extra_bytes_);
   ESP_LOGCONFIG(TAG, "  Activation duration: %ums", (unsigned) activation_duration_);
+  if (checkin_interval_ > 0) {
+    ESP_LOGCONFIG(TAG, "  Check-in filter: %u s +/- %u s", (unsigned) (checkin_interval_ / 1000),
+                  (unsigned) (checkin_tolerance_ / 1000));
+  } else {
+    ESP_LOGCONFIG(TAG, "  Check-in filter: off");
+  }
   ESP_LOGCONFIG(TAG, "  Registered devices: %u", (unsigned) sensors_.size());
   for (const auto &entry : sensors_) {
     ESP_LOGCONFIG(TAG, "    - ID 0x%04x", entry.first);

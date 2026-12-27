@@ -293,6 +293,26 @@ htzsafe:
       identifier: 0xXXXX     # 2-byte hex identifier from logs
 ```
 
+### Ignoring Check-ins
+
+The sensors also transmit by themselves to check in. A check-in uses the same header and ID as a
+trip, so without a filter it shows up as a false alarm. On an 0x34c1 sensor every check-in came
+7h27m to 7h31m after the sensor's previous transmission, whether that was a trip or a check-in.
+
+```yaml
+htzsafe:
+  checkin_interval: 7h29min   # default 0s = filter off
+  checkin_tolerance: 5min     # default 5min
+  last_message:               # optional text sensor with the raw bytes of the latest message
+    name: "Last message"
+```
+
+- A real trip that lands inside the window is ignored too.
+- The first message after a restart is always reported as a trip, because there is no earlier one
+  to measure from.
+- `last_message` looks like `trip 34C1 gap=23696s bytes=31 run92=27 data=...`. Compare a trip with a
+  check-in: if only trips have a long `run92`, `required_0x92_count: 10` is a more exact filter.
+
 ### Protocol Details
 
 The receiver uses a simple serial protocol:
